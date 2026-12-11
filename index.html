@@ -65,6 +65,11 @@ select { font: inherit; padding: 6px 8px; border-radius: 8px; border: 1px solid 
 details summary { cursor: pointer; color: var(--muted); font-size: 13px; padding: 4px 0; }
 #log { font: 12px/1.4 ui-monospace, monospace; white-space: pre-wrap; max-height: 220px; overflow: auto; color: var(--muted); margin: 8px 0 0; }
 .banner { padding: 12px 14px; border-radius: 12px; background: var(--card); border: 1px solid var(--line); }
+progress { width: 100%; height: 10px; accent-color: var(--acc); }
+input[type=file] { position: absolute; width: 1px; height: 1px; opacity: 0; }
+.filebtn { display: inline-block; font-weight: 600; border-radius: 10px; padding: 10px 14px; cursor: pointer;
+  color: var(--acc); border: 1px solid var(--line); }
+.err { color: var(--bad); }
 .confirm { display: none; margin-top: 10px; }
 .confirm.show { display: flex; }
 [hidden] { display: none !important; }
@@ -161,7 +166,23 @@ details summary { cursor: pointer; color: var(--muted); font-size: 13px; padding
 
     <section class="card">
       <h2>Firmware-Update</h2>
-      <p class="small muted" style="margin:0">Kommt im nächsten Schritt.</p>
+      <div id="otaInfo" class="small muted">–</div>
+      <div id="otaPick" style="margin-top:10px">
+        <label class="filebtn sec" for="otaFile">Firmware-Datei wählen (.pmrfw)</label>
+        <input type="file" id="otaFile" accept=".pmrfw,application/octet-stream">
+      </div>
+      <div id="otaPkg" class="small" style="margin-top:8px" hidden></div>
+      <div class="row" style="margin-top:10px">
+        <button id="btnOta" hidden>Installieren</button>
+        <button class="danger" id="btnOtaAbort" hidden>Abbrechen</button>
+      </div>
+      <div id="otaProg" hidden style="margin-top:10px">
+        <progress id="otaBar" max="1" value="0"></progress>
+        <div class="small muted" id="otaText"></div>
+      </div>
+      <p class="small muted" style="margin:10px 0 0">Die neue Firmware landet im zweiten Speicherplatz, die alte bleibt erhalten.
+        Nach dem Neustart prüft sich die neue Firmware selbst; startet sie nicht sauber, kommt nach spätestens zwei Minuten
+        automatisch die alte zurück. Während der Übertragung kann die Musik stocken.</p>
     </section>
   </div>
 
@@ -179,7 +200,8 @@ const EVT = "58740003-0b7d-4c3a-9e2f-1d6a8b3c5e70";
 
 const OP = { INFO: 0x01, GET: 0x02, SET: 0x03, NAME: 0x04, DEFS: 0x05, RESET: 0x06,
              STATUS: 0x10, SCAN: 0x11, SCAN_STOP: 0x12, PAIR: 0x13, FORGET: 0x14, RECONNECT: 0x15,
-             CHIME: 0x20, REBOOT: 0x21 };
+             CHIME: 0x20, REBOOT: 0x21,
+             OTA_INFO: 0x30, OTA_BEGIN: 0x31, OTA_DATA: 0x32, OTA_END: 0x33, OTA_APPLY: 0x34, OTA_ABORT: 0x35 };
 
 /* labels for the setting ids of the firmware (settings.h); ranges come from the device */
 const SETTINGS = {
@@ -189,6 +211,8 @@ const SETTINGS = {
   4:  { g: "grpRadio", label: "Busy-Leitung", type: "select", options: ["Aus", "An", "Automatisch"], hint: "Funk-Erkennung über ein Busy-/Squelch-Signal des Funkgeräts, falls angeschlossen (ohne Verzögerung). Automatisch: nutzt es, sobald es einmal aktiv war." },
   5:  { g: "grpRadio", label: "Automatische Lautstärke (AGC)", type: "bool" },
   6:  { g: "grpRadio", label: "Funk nur bei Aktivität durchlassen", type: "bool", hint: "Unterdrückt Rauschen zwischen den Durchgängen." },
+  16: { g: "grpRadio", label: "Pausen dämpfen (Expander)", type: "bool", hint: "Lernt den Grundpegel (Brummen, Rauschen) während des Empfangs und dämpft ihn in Sprechpausen um bis zu 20 dB. Die AGC hebt ihn dann auch nicht mehr an." },
+  15: { g: "grpRadio", label: "Brummfilter (Hochpass)", unit: "Hz", hint: "Entfernt Brummen und Subaudio-Töne (CTCSS) unterhalb dieser Frequenz aus dem Funkton. 300 = Standard, 0 = aus." },
   7:  { g: "grpMix",   label: "Musik absenken um", unit: "dB", hint: "Während Funk aktiv ist." },
   13: { g: "grpMix",   label: "Funk an Musiklautstärke anpassen", type: "bool", hint: "Die Firmware misst den Pegel der Musik und bringt den Funk auf denselben Pegel." },
   14: { g: "grpMix",   label: "Funk lauter als Musik um", unit: "dB", hint: "Zuschlag beim Anpassen, negativ = leiser." },
@@ -242,7 +266,7 @@ async function connect() {
     $("btnConnect").hidden = true;
     $("btnDisconnect").hidden = false;
     log("verbunden mit " + (dev.name || "?"));
-    send([OP.INFO]); send([OP.DEFS]); send([OP.GET]); send([OP.STATUS]);
+    send([OP.INFO]); send([OP.DEFS]); send([OP.GET]); send([OP.STATUS]); send([OP.OTA_INFO]);
   } catch (e) {
     log("Verbinden: " + e.message);
     setConn("nicht verbunden", "");
@@ -251,6 +275,7 @@ async function connect() {
 
 function onDisconnected() {
   log("getrennt");
+  otaDisconnected();
   cmdChar = evtChar = null;
   setConn("nicht verbunden", "");
   $("ui").hidden = true;
@@ -302,6 +327,9 @@ function onEvent(dv) {
       $("btnScan").textContent = "Suchen";
       $("scanHint").hidden = true;
       log("Suche beendet, " + found.size + " Geräte");
+      break;
+    case 0xB0: case 0xB1: case 0xB2: case 0xB3: case 0xB4: case 0xB5:
+      otaEvent(op, dv, bytes);
       break;
     case 0xEE:
       log(`Fehler bei Befehl 0x${bytes[1].toString(16)}: ${bytes[2]}`);
@@ -435,6 +463,192 @@ function update(el, id, meta, d) {
     el.querySelector(".val").textContent = fmt(v, meta, d);
   }
 }
+
+/* ---- firmware update (docs/ble_protokoll.md, opcodes 0x30..0x35) ---- */
+const OTA_ERR = {
+  1: "falscher Ablauf", 2: "Flash-Tabelle nicht für Updates eingerichtet (einmal per USB flashen)",
+  3: "Paket passt nicht in den Speicher", 4: "keine pmr-bt-Firmware", 5: "Firmware für ein anderes Board",
+  6: "Signatur ungültig (nicht mit dem richtigen Schlüssel signiert)", 7: "Fehler beim Schreiben in den Flash",
+  8: "Daten beschädigt (Prüfsumme)", 9: "Länge stimmt nicht", 10: "neue Firmware prüft sich noch, bitte kurz warten",
+  11: "zu wenig Speicher im Gerät",
+};
+const OTA_STATE = ["bereit", "empfängt", "geprüft, wartet auf Neustart", "neue Firmware läuft auf Probe"];
+let otaDev = null;          /* from 0xB0 */
+let otaPkg = null;          /* { bytes, board, version, imgLen } */
+let ota = null;             /* running transfer */
+let otaWaiter = null;
+
+function otaWait(ms) {
+  return new Promise(res => {
+    const t = setTimeout(() => { otaWaiter = null; res(null); }, ms);
+    otaWaiter = ev => { clearTimeout(t); otaWaiter = null; res(ev); };
+  });
+}
+
+function otaEvent(op, dv, b) {
+  if (op === 0xB0) {
+    otaDev = {
+      state: b[2], slot: b[3], layout: b[4], slotSize: dv.getUint32(5, true),
+      board: new TextDecoder().decode(b.slice(16)).replace(/\0.*$/, ""),
+    };
+    otaShowInfo();
+    return;
+  }
+  const ev = { op, status: b[1] };
+  if (op === 0xB1) { ev.chunk = dv.getUint16(2, true); ev.window = dv.getUint16(4, true); }
+  if (op === 0xB2) ev.offset = dv.getUint32(2, true);
+  if (ota && op === 0xB2) {
+    if (ev.status === 0) ota.acked = Math.max(ota.acked, ev.offset);
+    else if (ev.status === 1) { ota.acked = ev.offset; ota.sent = ev.offset; ota.resends++; }
+    else ota.error = ev.status;
+  }
+  if (otaWaiter) otaWaiter(ev);
+}
+
+function otaShowInfo() {
+  const d = otaDev;
+  if (!d) return;
+  let t = `Läuft aus Speicherplatz ${"AB"[d.slot]} · ${OTA_STATE[d.state] || "?"} · Board ${d.board}`;
+  if (!d.layout) t += " · Updates erst nach einmaligem Flashen per USB möglich";
+  $("otaInfo").textContent = t;
+  otaCheckPkg();
+}
+
+function otaCheckPkg() {
+  const el = $("otaPkg");
+  if (!otaPkg) { el.hidden = true; $("btnOta").hidden = true; return; }
+  el.hidden = false;
+  let problem = otaPkg.problem;
+  if (!problem && otaDev && otaPkg.board !== otaDev.board) problem = `für ${otaPkg.board}, dieses Gerät ist ${otaDev.board}`;
+  if (!problem && otaDev && !otaDev.layout) problem = "Gerät noch nicht für Updates eingerichtet";
+  if (!problem && otaDev && otaPkg.imgLen + 4096 > otaDev.slotSize) problem = "zu groß für einen Speicherplatz";
+  el.className = "small" + (problem ? " err" : "");
+  el.textContent = problem ? "Nicht installierbar: " + problem
+    : `pmr-bt ${otaPkg.version} für ${otaPkg.board}, ${Math.round(otaPkg.imgLen / 1024)} KB`;
+  $("btnOta").hidden = !!problem || !!ota;
+}
+
+$("otaFile").onchange = async e => {
+  const f = e.target.files[0];
+  e.target.value = "";
+  if (!f) return;
+  const bytes = new Uint8Array(await f.arrayBuffer());
+  const dv = new DataView(bytes.buffer);
+  const str = (o, n) => new TextDecoder().decode(bytes.slice(o, o + n)).replace(/\0.*$/, "");
+  otaPkg = { bytes, name: f.name };
+  if (bytes.length < 192 || str(0, 8) !== "PMRBTFW1" || dv.getUint32(8, true) !== 128) {
+    otaPkg.problem = "keine pmr-bt-Firmware-Datei";
+  } else {
+    otaPkg.imgLen = dv.getUint32(12, true);
+    otaPkg.board = str(48, 32);
+    otaPkg.version = str(80, 16);
+    if (otaPkg.imgLen + 192 !== bytes.length) otaPkg.problem = "Datei unvollständig";
+  }
+  otaCheckPkg();
+};
+
+function otaProgress(text) {
+  $("otaProg").hidden = false;
+  if (ota) $("otaBar").value = ota.acked / ota.total;
+  $("otaText").textContent = text;
+}
+
+async function otaRun() {
+  const pkg = otaPkg.bytes;
+  ota = { total: pkg.length, sent: 0, acked: 0, resends: 0, error: 0, abort: false, t0: Date.now() };
+  $("btnOta").hidden = true;
+  $("btnOtaAbort").hidden = false;
+  $("otaPick").hidden = true;
+  try {
+    otaProgress("Starte …");
+    const begin = new Uint8Array(5);
+    begin[0] = OP.OTA_BEGIN;
+    new DataView(begin.buffer).setUint32(1, pkg.length, true);
+    let pending = otaWait(5000);
+    send(begin);
+    let ev = await pending;
+    if (!ev || ev.op !== 0xB1) throw new Error("keine Antwort");
+    if (ev.status) throw new Error(OTA_ERR[ev.status] || "Fehler " + ev.status);
+    const chunk = ev.chunk, windowBytes = ev.window;
+    log(`Update: ${pkg.length} Bytes, Pakete ${chunk} B, Fenster ${windowBytes} B`);
+
+    let lastAck = 0, lastProgress = Date.now();
+    while (ota.acked < ota.total) {
+      if (ota.abort) throw new Error("abgebrochen");
+      if (ota.error) throw new Error(OTA_ERR[ota.error] || "Fehler " + ota.error);
+      if (!cmdChar) throw new Error("Verbindung verloren");
+      if (ota.acked !== lastAck) { lastAck = ota.acked; lastProgress = Date.now(); }
+      if (ota.sent < ota.total && ota.sent - ota.acked < windowBytes) {
+        const n = Math.min(chunk, ota.total - ota.sent);
+        const m = new Uint8Array(5 + n);
+        m[0] = OP.OTA_DATA;
+        new DataView(m.buffer).setUint32(1, ota.sent, true);
+        m.set(pkg.subarray(ota.sent, ota.sent + n), 5);
+        ota.sent += n;
+        await otaWrite(m);
+      } else {
+        await otaWait(1000);
+        if (Date.now() - lastProgress > 3000) {      /* nothing acknowledged for a while: resend */
+          ota.sent = ota.acked;
+          ota.resends++;
+          lastProgress = Date.now();
+        }
+      }
+      const s = (Date.now() - ota.t0) / 1000;
+      const kbs = ota.acked / 1024 / Math.max(s, 0.1);
+      const rest = kbs > 0 ? (ota.total - ota.acked) / 1024 / kbs : 0;
+      otaProgress(`${Math.round(ota.acked / 1024)} / ${Math.round(ota.total / 1024)} KB · ${kbs.toFixed(1)} KB/s · noch ca. ${Math.ceil(rest)} s`);
+    }
+
+    otaProgress("Prüfe …");
+    pending = otaWait(30000);
+    send([OP.OTA_END]);
+    ev = await pending;
+    if (!ev || ev.op !== 0xB3) throw new Error("keine Antwort beim Prüfen");
+    if (ev.status) throw new Error(OTA_ERR[ev.status] || "Fehler " + ev.status);
+    log(`Update übertragen in ${((Date.now() - ota.t0) / 1000).toFixed(0)} s, ${ota.resends}× wiederholt`);
+
+    otaProgress("Geprüft, starte neu …");
+    pending = otaWait(5000);
+    send([OP.OTA_APPLY]);
+    ev = await pending;
+    if (ev && ev.op === 0xB4 && ev.status) throw new Error(OTA_ERR[ev.status] || "Fehler " + ev.status);
+    otaProgress("Neustart. Die neue Firmware prüft sich ca. 15 s lang selbst, danach neu verbinden.");
+    otaPkg = null;
+    ota = null;
+    $("btnOtaAbort").hidden = true;
+    otaCheckPkg();
+    return;
+  } catch (e) {
+    log("Update: " + e.message);
+    otaProgress("Update fehlgeschlagen: " + e.message);
+    if (cmdChar) send([OP.OTA_ABORT]);
+  }
+  ota = null;
+  $("btnOtaAbort").hidden = true;
+  $("otaPick").hidden = false;
+  otaCheckPkg();
+}
+
+/* data packets: write without response, through the same queue as everything else */
+function otaWrite(m) {
+  q = q.then(async () => {
+    for (let i = 0; i < 20 && cmdChar; i++) {
+      try { await cmdChar.writeValueWithoutResponse(m); return; }
+      catch (e) { await new Promise(r => setTimeout(r, 20)); }   /* stack busy */
+    }
+  });
+  return q;
+}
+
+function otaDisconnected() {
+  otaDev = null;
+  if (ota) ota.abort = true;
+  $("otaInfo").textContent = "–";
+}
+
+$("btnOta").onclick = () => { if (otaPkg && !ota) otaRun(); };
+$("btnOtaAbort").onclick = () => { if (ota) ota.abort = true; };
 
 /* ---- buttons ---- */
 function confirmBox(btn, box, yes, no, action) {
